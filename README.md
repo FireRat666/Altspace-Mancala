@@ -13,6 +13,7 @@ To try it, open <https://mancala.firer.at> in Altspace or Banter.
 - Seat locking: claim a side so only you can move it. While a game is under way only its seated players can reset it (or anyone, once a seat is left idle or empty)
 - Switches itself off when you are far away, so it costs nothing elsewhere in the world
 - Several independent boards in one world
+- An (i) button on the panel: who made the game, a link to its guide page, and a Donate button
 
 ## Add it to an Altspace world (snippet)
 
