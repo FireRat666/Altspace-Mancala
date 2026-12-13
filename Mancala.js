@@ -865,11 +865,15 @@
         turnGuard.lastMove = (data && data.lastMove) || null;
     }
 
+    // The seats from the last saved state: a side shows its player's name once someone claims it.
+    let seatNames = {};
+    const sideName = side => (seatNames[side] && seatNames[side].name) || `Player ${side}`;
+
     function turnStatusText() {
         const g = state.game;
         const score = `${g.pits[6]} - ${g.pits[13]}`;
-        if (g.gameOver) return g.winner === 'draw' ? `Draw!  ${score}` : `Player ${g.winner} wins!  ${score}`;
-        return `Player ${g.currentPlayer}'s turn  ${score}`;
+        if (g.gameOver) return g.winner === 'draw' ? `Draw!  ${score}` : `${sideName(g.winner)} wins!  ${score}`;
+        return `${sideName(g.currentPlayer)}'s turn  ${score}`;
     }
 
     // --- AI ---
@@ -1122,6 +1126,7 @@
                 const data = JSON.parse(val);
                 loadLastMove(data);
                 state.game.loadState(data);
+                seatNames = (data && data.seats) || {};
                 panel.load(data);
                 console.log("Mancala: Loaded existing state");
             } catch (e) {
@@ -1146,6 +1151,7 @@
                         const data = JSON.parse(val);
                         loadLastMove(data);
                         state.game.loadState(data);
+                        seatNames = (data && data.seats) || {};
                         panel.load(data);
                         syncVisuals();
                     } catch (e) {
@@ -1249,10 +1255,21 @@
             P.data = data;
             P.lastActionTime = data.lastActionTime;
             P.seenAt = Date.now();
+            // Every write is marked, so we can tell if it never came back from the space: two people
+            // moving at the same moment both write the whole state, and only the last write stays.
+            const writeId = Math.random().toString(36).slice(2, 10);
+            data.writeId = writeId;
+            P.sent = { id: writeId, confirmed: false };
+            clearTimeout(P.sentTimer);
+            P.sentTimer = setTimeout(() => {
+                if (P.sent && P.sent.id === writeId && !P.sent.confirmed) notice("Your move was lost: someone moved at the same time");
+                P.sent = null;
+            }, 5000);
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
+            if (P.sent && data && data.writeId === P.sent.id) P.sent.confirmed = true;
             P.data = data || null;
             P.seats = (data && data.seats) || {};
             const t = (data && data.lastActionTime) || 0;
