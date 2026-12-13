@@ -1215,7 +1215,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1225,10 +1225,12 @@
         const AI_UID = 'ai';
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
         const present = uid => !!uid && (String(uid) === AI_UID || (scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
-        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds.
+        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds. Timed on this
+        // device's clock from when the last action arrived here, because players' clocks can be minutes
+        // apart and lastActionTime comes from whoever wrote it.
         const idle = side => {
             if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.lastActionTime) return false;
-            return Date.now() - P.lastActionTime > config.lockTimeout * 1000;
+            return Date.now() - P.seenAt > config.lockTimeout * 1000;
         };
         const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
         const isHost = () => {
@@ -1246,13 +1248,16 @@
             data.lastActionTime = Date.now();
             P.data = data;
             P.lastActionTime = data.lastActionTime;
+            P.seenAt = Date.now();
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
             P.data = data || null;
             P.seats = (data && data.seats) || {};
-            P.lastActionTime = (data && data.lastActionTime) || 0;
+            const t = (data && data.lastActionTime) || 0;
+            if (t !== P.lastActionTime) P.seenAt = Date.now();
+            P.lastActionTime = t;
             update();
             checkAI();
         }
