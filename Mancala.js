@@ -488,7 +488,7 @@
                 rollingBack = true;
                 loadLastMove(data);
                 if (data) state.game.loadState(data); else state.game.reset();
-                seatNames = (data && data.seats) || {};
+                seatNames = (data && data.seats) || {}; winnerName = (data && data.winnerName) || null;
                 panel.load(data);
                 syncVisuals();
             },
@@ -888,12 +888,13 @@
 
     // The seats from the last saved state: a side shows its player's name once someone claims it.
     let seatNames = {};
+    let winnerName = null; // saved with the move that ended the game
     const sideName = side => (seatNames[side] && seatNames[side].name) || `Player ${side}`;
 
     function turnStatusText() {
         const g = state.game;
         const score = `${g.pits[6]} - ${g.pits[13]}`;
-        if (g.gameOver) return g.winner === 'draw' ? `Draw!  ${score}` : `${sideName(g.winner)} wins!  ${score}`;
+        if (g.gameOver) return g.winner === 'draw' ? `Draw!  ${score}` : `${winnerName || sideName(g.winner)} wins!  ${score}`;
         return `${sideName(g.currentPlayer)}'s turn  ${score}`;
     }
 
@@ -1026,6 +1027,8 @@
         const data = state.game.getState();
         if (side !== undefined) stampMove(data, side);
         if (byAI) data.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
+        // The winner's name as it is now: seats can change after the game ends.
+        if (data.gameOver && data.winner && data.winner !== 'draw') data.winnerName = sideName(data.winner);
         panel.stamp(data);
         BS.BanterScene.GetInstance().SetPublicSpaceProps({ [key]: JSON.stringify(data) });
         syncVisuals();
@@ -1147,7 +1150,7 @@
                 const data = JSON.parse(val);
                 loadLastMove(data);
                 state.game.loadState(data);
-                seatNames = (data && data.seats) || {};
+                seatNames = (data && data.seats) || {}; winnerName = (data && data.winnerName) || null;
                 panel.load(data);
                 console.log("Mancala: Loaded existing state");
             } catch (e) {
@@ -1172,7 +1175,7 @@
                         const data = JSON.parse(val);
                         loadLastMove(data);
                         state.game.loadState(data);
-                        seatNames = (data && data.seats) || {};
+                        seatNames = (data && data.seats) || {}; winnerName = (data && data.winnerName) || null;
                         panel.load(data);
                         syncVisuals();
                     } catch (e) {
@@ -1302,7 +1305,8 @@
             const contains = new Set();
             const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
             if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
-            if (isBoardKind(kind) && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+            if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+            if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
             const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
             entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
             entry.timer = setTimeout(() => lost(entry), 5000);
@@ -1389,6 +1393,16 @@
         // --- Rules ---
         // True if the local player may move for `side`. Takes over an abandoned seat; otherwise
         // shows a notice and returns false when someone else holds it.
+        // True if the local player could move for `side` now (their seat, a free seat or no seat),
+        // without taking the seat or showing a notice.
+        function couldMove(side) {
+            const seat = P.seats[side];
+            if (!seat) return true;
+            if (seat.ai) return false;
+            const m = me();
+            return !!m && (String(seat.uid) === m.uid || free(side));
+        }
+
         function mayMove(side) {
             const seat = P.seats[side];
             if (!seat) return true;
@@ -1465,7 +1479,7 @@
             const m = me();
             if (!m) return notice("Could not find your user id");
             const humans = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai && present(P.seats[s.id].uid));
-            if (!opts.resetFreely() && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
+            if (!opts.resetFreely() && humans.length > 0 && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
                 return notice("Only the seated players can change the AI");
             }
             const aiSide = opts.sides.find(s => isAI(s.id));
@@ -1695,7 +1709,7 @@
             writeSeats(seats);
         });
 
-        const api = { build, stamp, load, idleIn, mayMove, notice, update, clickSeat, clickReset, clickAI };
+        const api = { build, stamp, load, idleIn, mayMove, couldMove, notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
             ...api,
