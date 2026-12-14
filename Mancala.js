@@ -476,6 +476,20 @@
             await createLabels();
         }
         panel = createGamePanel({
+            // A move of ours that never came back: show the saved game again (the board was already changed).
+            onLost: () => {
+                const s = BS.BanterScene.GetInstance().spaceState;
+                const val = (s.public && s.public[`mancala_game_${config.instance}`]) || (s.protected && s.protected[`mancala_game_${config.instance}`]);
+                if (!val) return;
+                try {
+                    const data = JSON.parse(val);
+                    loadLastMove(data);
+                    state.game.loadState(data);
+                    seatNames = (data && data.seats) || {};
+                    panel.load(data);
+                    syncVisuals();
+                } catch (e) { console.error(e); }
+            },
             title: "Mancala",
             key: `mancala_game_${config.instance}`,
             root: state.boardRoot,
@@ -1265,7 +1279,12 @@
             data.writeId = writeId;
             P.lastSeenKey = writeId; // our own echo isn't a new action
             const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
-            const entry = { id: writeId, kind, covers: base ? [builtOn, ...base.covers] : [] };
+            const covers = base ? [builtOn, ...base.covers] : [];
+            // Seat and VS AI changes still on their way are in P.seats, so any write carries them too: it
+            // settles them when it comes back (but not earlier moves, which it doesn't contain).
+            for (const w of P.sent) if (w.seats && !covers.includes(w.id) && sameSeats(w.seats, data.seats)) covers.push(w.id);
+            if (kind === 'move' && ((data.lastMove && data.lastMove.uid === 'ai') || (data.moveBy && data.moveBy.uid === 'ai'))) kind = 'aimove';
+            const entry = { id: writeId, kind, covers, seats: kind === 'seats' || kind === 'ai' ? { ...data.seats } : null };
             entry.timer = setTimeout(() => {
                 const k = P.sent.indexOf(entry);
                 if (k < 0) return;
@@ -1273,13 +1292,22 @@
                 notice(LOST[kind] || LOST.move);
                 // Show the seats last seen in the space again (unless a newer write of ours is still on its
                 // way), so the next click retries the change that didn't land.
-                if (!P.sent.length) { P.seats = { ...P.observedSeats }; update(); }
+                if (!P.sent.length) {
+                    P.seats = { ...P.observedSeats };
+                    update();
+                    if (opts.onLost) opts.onLost(); // e.g. put back a board the game changed before the write
+                }
             }, 5000);
             P.sent.push(entry);
             return data;
         }
+        // True if every side set in `mine` has the same seat in `seats`.
+        function sameSeats(mine, seats) {
+            return Object.keys(mine).every(k => JSON.stringify(mine[k] || null) === JSON.stringify((seats || {})[k] || null));
+        }
         const LOST = {
-            move: "Your move didn't go through: someone else wrote at the same moment. Try again",
+            move: "Your move didn't go through: someone else wrote at the same moment. Make it again",
+            aimove: "The AI's move didn't go through. It will move again",
             seats: "Your seat change didn't go through. Try again",
             ai: "The VS AI change didn't go through. Press VS AI again"
         };
