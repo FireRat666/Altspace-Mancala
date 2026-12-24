@@ -372,11 +372,13 @@
         return config.lighting === 'lit' ? "Standard" : "Unlit/Diffuse";
     }
 
+    // Player 1 sits on +z facing -z, so their right is -x: their pits run from their left (+x) to
+    // their right, their store (6) is on their right, and stones go counter-clockwise, as in the guide.
     function pitCenter(index) {
-        if (index === 6) return { x: LAYOUT.storeX, z: 0 };
-        if (index === 13) return { x: -LAYOUT.storeX, z: 0 };
-        if (index < 6) return { x: (index - 2.5) * LAYOUT.pitSpacing, z: LAYOUT.rowSpacing / 2 };
-        return { x: (2.5 - (index - 7)) * LAYOUT.pitSpacing, z: -LAYOUT.rowSpacing / 2 };
+        if (index === 6) return { x: -LAYOUT.storeX, z: 0 };
+        if (index === 13) return { x: LAYOUT.storeX, z: 0 };
+        if (index < 6) return { x: (2.5 - index) * LAYOUT.pitSpacing, z: LAYOUT.rowSpacing / 2 };
+        return { x: ((index - 7) - 2.5) * LAYOUT.pitSpacing, z: -LAYOUT.rowSpacing / 2 };
     }
 
     // Resting spots for stones in a pit (circle) or store (oval), in fill order. Each layer is
