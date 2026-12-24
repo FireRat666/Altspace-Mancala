@@ -503,6 +503,7 @@
             root: () => state.boardRoot,
             buildBoard,
             clearBoard: () => {
+                drawGen++; // a draw still running stops (see fresh)
                 state.boardRoot = state.pitsRoot = state.stonesRoot = null;
                 state.pitObjects = [];
                 state.stoneObjects = [];
@@ -1064,7 +1065,8 @@
                 try {
                     while (redrawAgain && state.shown) {
                         redrawAgain = false;
-                        await renderVisuals();
+                        try { await renderVisuals(); }
+                        catch (e) { if (e === STALE) break; throw e; } // the board was deleted meanwhile
                     }
                 } finally {
                     redrawing = null;
@@ -1076,8 +1078,10 @@
 
     async function renderVisuals() {
         const game = state.game;
+        const gen = drawGen;
 
         for (let i = 0; i < 14; i++) {
+            if (gen !== drawGen) return;
             await updatePitStones(i, game.pits[i]);
 
             const texts = state.countTexts[i];
@@ -1098,6 +1102,7 @@
 
     async function updatePitStones(pitIndex, targetCount) {
         const currentStones = state.stoneObjects[pitIndex];
+        if (!currentStones) return;
 
         // Remove excess stones (from the top of the heap)
         while (currentStones.length > targetCount) {
@@ -1110,13 +1115,23 @@
         // Add missing stones
         while (currentStones.length < targetCount) {
             const stone = await createStone(pitIndex, currentStones.length);
-            if (stone) {
-                currentStones.push(stone);
-            }
+            if (!stone) break; // (no place for it: tried again on the next redraw, rather than over and over now)
+            currentStones.push(stone);
         }
     }
 
+    // Objects made while the board is deleted (a draw still running when the player walked away) are deleted
+    // at once, and the draw that made them stops: it would otherwise work on the cleared board (see clearBoard).
+    let drawGen = 0;
+    const STALE = new Error("board deleted");
+    function fresh(gen, obj) {
+        if (gen === drawGen) return obj;
+        try { if (obj) obj.Destroy(); } catch (e) { }
+        throw STALE;
+    }
+
     async function createStone(pitIndex, stoneIndex) {
+        const gen = drawGen; // (see fresh)
         const spots = state.stoneSpots[pitIndex];
         const c = pitCenter(pitIndex);
         if (!spots) return null;
@@ -1147,7 +1162,7 @@
         // Stones need unique material instance
         await stone.AddComponent(new BS.BanterMaterial(shaderFor(false), "", hexToVector4(colorHex), BS.MaterialSide.Front, false, `stone_${pitIndex}_${stoneIndex}`));
 
-        return stone;
+        return fresh(gen, stone);
     }
 
     async function checkForExistingState() {
@@ -2524,6 +2539,8 @@
                 P.culled = false;
                 await opts.redraw();
                 await build();
+                // (a panel that failed to build counts as a failed build: deleted and tried again)
+                if (!config.hideUI && !P.ui) throw new Error("the panel wasn't built");
             } catch (e) {
                 retryAt = steadyNow() + 10000;
                 await deleteGame(); // whatever was built of it
