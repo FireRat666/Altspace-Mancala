@@ -1025,8 +1025,8 @@
             return;
         }
 
+        if (turnOnCooldown(state.game.currentPlayer)) return; // (first: mayMove may take an idle seat, which only the move should write)
         if (!panel.mayMove(state.game.currentPlayer)) return;
-        if (turnOnCooldown(state.game.currentPlayer)) return;
         const side = state.game.currentPlayer;
 
         console.log(`Mancala: Player ${side} clicked pit ${pitIndex}`);
@@ -1184,6 +1184,7 @@
                 state.game.loadState(data);
                 seatNames = (data && data.seats) || {}; winnerName = (data && data.winnerName) || null;
                 panel.load(data);
+                syncVisuals(); // the board may already be built (with the opening position) while this waited for the user
                 console.log("Mancala: Loaded existing state");
             } catch (e) {
                 console.error("Failed to parse mancala state", e);
