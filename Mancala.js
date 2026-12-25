@@ -34,9 +34,9 @@
     const parseVector3 = (str, defaultVal) => {
         if (!str) return defaultVal;
         const s = str.trim();
-        if (s.includes(' ')) {
-            const parts = s.split(' ').map(Number);
-            if (parts.length === 3) return [parts[0], parts[1], parts[2]];
+        if (/\s/.test(s)) {
+            const parts = s.split(/\s+/).map(Number); // (any run of spaces between the numbers)
+            if (parts.length === 3 && parts.slice(0, 3).every(Number.isFinite)) return [parts[0], parts[1], parts[2]];
         } else {
             const val = parseFloat(s);
             if (!isNaN(val)) return [val, val, val];
@@ -116,11 +116,11 @@
 
             for (const key of keys) {
                 const val = getFromURL(key);
-                if (val !== null) return val;
+                if (val !== null && val.trim() !== '') return val.trim(); // (an empty setting keeps the default)
             }
             for (const key of keys) {
                 const val = getFromScriptTag(key);
-                if (val !== null) return val;
+                if (val !== null && val.trim() !== '') return val.trim(); // (an empty setting keeps the default)
             }
 
             return defaultValue;
@@ -372,11 +372,13 @@
         return config.lighting === 'lit' ? "Standard" : "Unlit/Diffuse";
     }
 
+    // Player 1 sits on +z facing -z, so their right is -x: their pits run from their left (+x) to
+    // their right, their store (6) is on their right, and stones go counter-clockwise, as in the guide.
     function pitCenter(index) {
-        if (index === 6) return { x: LAYOUT.storeX, z: 0 };
-        if (index === 13) return { x: -LAYOUT.storeX, z: 0 };
-        if (index < 6) return { x: (index - 2.5) * LAYOUT.pitSpacing, z: LAYOUT.rowSpacing / 2 };
-        return { x: (2.5 - (index - 7)) * LAYOUT.pitSpacing, z: -LAYOUT.rowSpacing / 2 };
+        if (index === 6) return { x: -LAYOUT.storeX, z: 0 };
+        if (index === 13) return { x: LAYOUT.storeX, z: 0 };
+        if (index < 6) return { x: (2.5 - index) * LAYOUT.pitSpacing, z: LAYOUT.rowSpacing / 2 };
+        return { x: ((index - 7) - 2.5) * LAYOUT.pitSpacing, z: -LAYOUT.rowSpacing / 2 };
     }
 
     // Resting spots for stones in a pit (circle) or store (oval), in fill order. Each layer is
@@ -492,6 +494,7 @@
                 let data = null;
                 try { data = val ? JSON.parse(val) : null; } catch (e) { console.error(e); }
                 rollingBack = true;
+                state.syncingId = null; // (nothing of ours is on its way to wait for)
                 loadLastMove(data);
                 if (data) state.game.loadState(data); else state.game.reset();
                 seatNames = (data && data.seats) || {}; winnerName = (data && data.winnerName) || null;
@@ -503,6 +506,7 @@
             root: () => state.boardRoot,
             buildBoard,
             clearBoard: () => {
+                drawGen++; // a draw still running stops (see fresh)
                 state.boardRoot = state.pitsRoot = state.stonesRoot = null;
                 state.pitObjects = [];
                 state.stoneObjects = [];
@@ -1012,6 +1016,7 @@
             console.log("Mancala: Game is over");
             return;
         }
+        if (syncLocked()) return; // our last move is still on its way
 
         // Check if it's a valid pit for current player
         if (!state.game.isOwnPit(state.game.currentPlayer, pitIndex)) {
@@ -1024,8 +1029,8 @@
             return;
         }
 
+        if (turnOnCooldown(state.game.currentPlayer)) return; // (first: mayMove may take an idle seat, which only the move should write)
         if (!panel.mayMove(state.game.currentPlayer)) return;
-        if (turnOnCooldown(state.game.currentPlayer)) return;
         const side = state.game.currentPlayer;
 
         console.log(`Mancala: Player ${side} clicked pit ${pitIndex}`);
@@ -1035,6 +1040,10 @@
         }
     }
 
+    // Our last write, until it comes back (or 4 s pass, for one that was lost): no move is made on top of it
+    // meanwhile, or its echo would put the board back to before the newer move here for a moment.
+    function syncLocked() { return !!state.syncingId && steadyNow() - (state.syncingSince || 0) < 4000; }
+
     // `side` is the player who just moved; leave it out for a reset.
     function syncState(side, byAI = false) {
         const key = `mancala_game_${config.instance}`;
@@ -1042,6 +1051,7 @@
         if (side !== undefined) stampMove(data, side);
         if (byAI) data.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
         panel.stamp(data);
+        state.syncingId = data.writeId; state.syncingSince = steadyNow(); // (see syncLocked)
         // The winner's name from the seats this move is saved with: seats can change after the game ends.
         if (data.gameOver && data.winner && data.winner !== 'draw') {
             const seat = data.seats && data.seats[data.winner];
@@ -1064,7 +1074,8 @@
                 try {
                     while (redrawAgain && state.shown) {
                         redrawAgain = false;
-                        await renderVisuals();
+                        try { await renderVisuals(); }
+                        catch (e) { if (e === STALE) continue; throw e; } // the board was deleted meanwhile (a board built since, and asking for a redraw, is drawn next)
                     }
                 } finally {
                     redrawing = null;
@@ -1076,8 +1087,10 @@
 
     async function renderVisuals() {
         const game = state.game;
+        const gen = drawGen;
 
         for (let i = 0; i < 14; i++) {
+            if (gen !== drawGen) return;
             await updatePitStones(i, game.pits[i]);
 
             const texts = state.countTexts[i];
@@ -1098,6 +1111,7 @@
 
     async function updatePitStones(pitIndex, targetCount) {
         const currentStones = state.stoneObjects[pitIndex];
+        if (!currentStones) return;
 
         // Remove excess stones (from the top of the heap)
         while (currentStones.length > targetCount) {
@@ -1110,13 +1124,23 @@
         // Add missing stones
         while (currentStones.length < targetCount) {
             const stone = await createStone(pitIndex, currentStones.length);
-            if (stone) {
-                currentStones.push(stone);
-            }
+            if (!stone) break; // (no place for it: tried again on the next redraw, rather than over and over now)
+            currentStones.push(stone);
         }
     }
 
+    // Objects made while the board is deleted (a draw still running when the player walked away) are deleted
+    // at once, and the draw that made them stops: it would otherwise work on the cleared board (see clearBoard).
+    let drawGen = 0;
+    const STALE = new Error("board deleted");
+    function fresh(gen, obj) {
+        if (gen === drawGen) return obj;
+        try { if (obj) obj.Destroy(); } catch (e) { }
+        throw STALE;
+    }
+
     async function createStone(pitIndex, stoneIndex) {
+        const gen = drawGen; // (see fresh)
         const spots = state.stoneSpots[pitIndex];
         const c = pitCenter(pitIndex);
         if (!spots) return null;
@@ -1147,7 +1171,7 @@
         // Stones need unique material instance
         await stone.AddComponent(new BS.BanterMaterial(shaderFor(false), "", hexToVector4(colorHex), BS.MaterialSide.Front, false, `stone_${pitIndex}_${stoneIndex}`));
 
-        return stone;
+        return fresh(gen, stone);
     }
 
     async function checkForExistingState() {
@@ -1169,6 +1193,7 @@
                 state.game.loadState(data);
                 seatNames = (data && data.seats) || {}; winnerName = (data && data.winnerName) || null;
                 panel.load(data);
+                syncVisuals(); // the board may already be built (with the opening position) while this waited for the user
                 console.log("Mancala: Loaded existing state");
             } catch (e) {
                 console.error("Failed to parse mancala state", e);
@@ -1194,6 +1219,7 @@
                         state.game.loadState(data);
                         seatNames = (data && data.seats) || {}; winnerName = (data && data.winnerName) || null;
                         panel.load(data);
+                        if (data && state.syncingId && (data.writeId === state.syncingId || panel.shown(state.syncingId))) state.syncingId = null; // (our last write, or one built on it)
                         syncVisuals();
                     } catch (e) {
                         console.error(e);
@@ -1318,6 +1344,367 @@
     const steadyNow = () => NET_TIME.mono();
     const netNow = () => Math.round(NET_TIME.now());
 
+    // --- The bar under the panel, which moves it ---
+    // The same code is in each of the board games, and works as the one under Fire-V-Player's playlist
+    // panel. A click on the bar picks the panel up and takes it along until the next click puts it down:
+    // - In VR it is held by the hand that clicked, as if on the end of its pointer.
+    // - On desktop an invisible screen goes up just in front of the eyes, so the cursor is always on
+    //   something that says where it is. The panel stays on the cursor's line, and the scroll wheel
+    //   brings it closer or sends it further.
+    // Each player moves only their own copy of the panel. It stays there until they reload the world.
+    const MOVE_BAR = { width: 300, height: 40, gap: 4, idle: '#9a9aa0', hover: '#d8d8de', held: '#4CAF50' };
+
+    // What every game in the world shares for this: where the head and hands are, the invisible screen,
+    // and the one drag there can be at a time.
+    function moveRig() {
+        if (window.__firerMoveRig3) return window.__firerMoveRig3;
+        const scene = BS.BanterScene.GetInstance();
+        const PN = BS.PN || BS.PropertyName;
+        const wait = ms => new Promise(r => setTimeout(r, ms));
+        const v3 = p => Array.isArray(p) ? p.slice() : [p.x, p.y, p.z];
+        const q4 = q => Array.isArray(q) ? q.slice() : [q.x, q.y, q.z, q.w];
+        const add = (a, b) => a.map((v, i) => v + b[i]);
+        const sub = (a, b) => a.map((v, i) => v - b[i]);
+        // Rotations in Unity's convention: Euler degrees applied Z, then X, then Y.
+        const qMul = (a, b) => [
+            a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+            a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+            a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+            a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
+        ];
+        const qInv = q => [-q[0], -q[1], -q[2], q[3]];
+        const qRotate = (q, v) => qMul(qMul(q, [v[0], v[1], v[2], 0]), qInv(q)).slice(0, 3);
+        const qEuler = e => {
+            const ax = (i, deg) => { const q = [0, 0, 0, Math.cos(deg * Math.PI / 360)]; q[i] = Math.sin(deg * Math.PI / 360); return q; };
+            return qMul(qMul(ax(1, e[1]), ax(0, e[0])), ax(2, e[2]));
+        };
+        const qToEuler = q => {
+            const [x, y, z, w] = q, R = 180 / Math.PI;
+            const sx = Math.max(-1, Math.min(1, 2 * (w * x - y * z)));
+            if (Math.abs(sx) > 1 - 1e-9) return [Math.sign(sx) * 90, 2 * Math.atan2(y, w) * R, 0];
+            return [Math.asin(sx) * R, Math.atan2(2 * (w * y + x * z), 1 - 2 * (x * x + y * y)) * R, Math.atan2(2 * (w * z + x * y), 1 - 2 * (x * x + z * z)) * R];
+        };
+        async function setLocal(go, pos, euler) {
+            if (pos) {
+                if (typeof go.SetLocalPosition === 'function') await go.SetLocalPosition(new BS.Vector3(...pos));
+                else go.transform.localPosition = new BS.Vector3(...pos);
+            }
+            if (euler) {
+                if (typeof go.SetLocalEulerAngles === 'function') await go.SetLocalEulerAngles(new BS.Vector3(...euler));
+                else go.transform.localEulerAngles = new BS.Vector3(...euler);
+            }
+        }
+        const rig = window.__firerMoveRig3 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
+
+        // --- Where the head and hands are, in the world ---
+        // Empty objects on them, whose places Unity reports. The SDK drops attachments when the player
+        // leaves, so they are made again when they come back.
+        const poses = {}; // head, left, right: { pos, q }
+        let markers = [], gen = 0, updateHead = null;
+        const headPose = () => poses.head || updateHead;
+        scene.On('pose-update', e => {
+            const h = e && e.detail && e.detail.head;
+            if (h && h.position && h.rotation) updateHead = { pos: v3(h.position), q: q4(h.rotation) };
+        });
+        function dropMarkers() {
+            gen++;
+            if (rig.drag) end(); // any drag, the desktop one too: its timer stops and its screen goes out of sight
+            for (const go of markers) { try { go.Destroy(); } catch (e) { } }
+            markers = [];
+            for (const k of Object.keys(poses)) delete poses[k];
+        }
+        async function follow(part, attach) {
+            const mine = gen;
+            let go = null;
+            try {
+                go = await new BS.GameObject(`MoveBar_${part}`).Async();
+                if (gen !== mine) { go.Destroy(); return; }
+                markers.push(go);
+                await attach(go);
+                if (gen !== mine || typeof go.WatchTransform !== 'function' || !PN) return;
+                await go.WatchTransform([PN.position, PN.rotation], t => {
+                    if (gen === mine && t && t.position && t.rotation) poses[part] = { pos: v3(t.position), q: q4(t.rotation) };
+                });
+            } catch (e) { console.warn(`Move bar: could not follow the ${part}`, e); }
+        }
+        async function makeMarkers() {
+            dropMarkers();
+            const mine = gen;
+            while (!scene.localUser || scene.localUser.uid === undefined) await wait(500);
+            await wait(1000); // so the SDK is ready to attach
+            if (gen !== mine) return;
+            const uid = scene.localUser.uid;
+            const LAP = BS.LegacyAttachmentPosition || {};
+            const legacy = typeof scene.LegacyAttachObject === 'function';
+            if (typeof BS.AttachedObject === 'function') {
+                await follow('head', async go => {
+                    const attached = await go.AddComponent(new BS.AttachedObject({ uid, avatarAttachmentPoint: BS.AvatarBoneName ? BS.AvatarBoneName.HEAD : 0 }));
+                    await attached.Attach(uid);
+                });
+            } else if (legacy && LAP.HEAD !== undefined) await follow('head', go => scene.LegacyAttachObject(go, uid, LAP.HEAD));
+            if (!rig.vr || !legacy) return;
+            for (const [side, part] of [['left', LAP.LEFT_HAND !== undefined ? LAP.LEFT_HAND : 2], ['right', LAP.RIGHT_HAND !== undefined ? LAP.RIGHT_HAND : 3]]) {
+                if (gen !== mine) return;
+                await follow(side, go => scene.LegacyAttachObject(go, uid, part));
+            }
+        }
+        scene.On('user-left', e => { if (e && e.detail && e.detail.isLocal) dropMarkers(); });
+        scene.On('user-joined', e => { if (e && e.detail && e.detail.isLocal && !markers.length) setTimeout(() => { if (!markers.length) makeMarkers(); }, 5000); });
+
+        // Which hand clicked: the client's trigger events say so. The holding hand's next press puts the
+        // panel down, wherever it points.
+        let trigger = null;
+        scene.On('button-pressed', e => {
+            const b = e && e.detail;
+            if (!b || !BS.ButtonType || b.button !== BS.ButtonType.TRIGGER) return;
+            const HS = BS.HandSide || {};
+            const side = b.side === 'left' || (HS.LEFT !== undefined && b.side === HS.LEFT) ? 'left'
+                : b.side === 'right' || (HS.RIGHT !== undefined && b.side === HS.RIGHT) ? 'right' : null;
+            if (!side) return;
+            trigger = { side, at: Date.now() };
+            if (rig.drag && rig.drag.hand === side && Date.now() - rig.drag.at > 400) end();
+        });
+        // The hand whose trigger just went down, else the one pointing most nearly at `grab`.
+        function pickHand(grab, pressed, at) {
+            if (pressed && at - pressed.at < 800) return poses[pressed.side] ? pressed.side : null;
+            let best = null, bestDot = -2;
+            for (const side of ['left', 'right']) {
+                const h = poses[side];
+                if (!h) continue;
+                const f = qRotate(h.q, [0, 0, 1]), v = sub(grab, h.pos);
+                const dot = (f[0] * v[0] + f[1] * v[1] + f[2] * v[2]) / (Math.hypot(...v) || 1);
+                if (dot > bestDot) { bestDot = dot; best = side; }
+            }
+            return best;
+        }
+
+        // --- Dragging ---
+        // `bar`: { place, toWorld, toLocal, mover, metresPerPx, dropM, showGrip } (see addMoveBar).
+        let writes = Promise.resolve(); // the drag's writes still on their way
+        // The panel turns to face the player (its billboard): its turn about the vertical, seen from `head`.
+        const facing = (pos, head) => {
+            const x = pos[0] - head[0], z = pos[2] - head[2];
+            return qEuler([0, Math.hypot(x, z) > 0.05 ? Math.atan2(x, z) * 180 / Math.PI : 0, 0]);
+        };
+        function start(bar, e) {
+            if (rig.drag) return;
+            const d = rig.drag = { bar, at: Date.now(), trigger, busy: true, from: bar.place.slice() };
+            bar.showGrip();
+            writes = writes.then(() => begin(d, e)).catch(err => {
+                console.warn('Move bar: could not pick the panel up', err);
+                if (rig.drag === d) end();
+            }).then(() => { d.busy = false; });
+        }
+        function begin(d, e) {
+            if (rig.drag !== d) return;
+            const { bar } = d, head = headPose();
+            if (!head) { end(); return; } // not known yet
+            const centre = bar.toWorld(bar.place);
+            // The point on the bar that was clicked, from the panel's middle.
+            const x = e && Number(e.clientX);
+            const px = e && e.clientX != null && Number.isFinite(x) ? Math.max(0, Math.min(MOVE_BAR.width, x)) : MOVE_BAR.width / 2;
+            d.grabOff = [(px - MOVE_BAR.width / 2) * bar.metresPerPx, -bar.dropM, 0];
+            const grab = add(centre, d.bar.offset(facing(centre, head.pos), d.grabOff));
+            d.hand = rig.vr ? pickHand(grab, d.trigger, d.at) : null;
+            if (d.hand) {
+                const h = poses[d.hand];
+                d.local = qRotate(qInv(h.q), sub(grab, h.pos));
+            } else {
+                const v = sub(grab, head.pos), len = Math.hypot(...v);
+                d.dist = len > 1e-6 ? len : 0.3;
+                d.dir = len > 1e-6 ? qRotate(qInv(head.q), v.map(c => c / len)) : [0, 0, 1];
+                makeScreen().catch(err => console.warn('Move bar: could not make the drag screen', err));
+            }
+            d.centre = centre;
+            d.timer = setInterval(() => tick(d), 33);
+        }
+        // Puts the panel where the hand or the cursor's line has it now. One round of writes at a time.
+        function tick(d) {
+            const head = headPose();
+            if (rig.drag !== d || d.busy || !head) return;
+            let target, plane = null;
+            if (d.hand) {
+                const h = poses[d.hand];
+                if (!h) return;
+                target = add(h.pos, qRotate(h.q, d.local));
+            } else {
+                target = add(head.pos, qRotate(head.q, d.dir).map(c => c * d.dist));
+                // The invisible screen stays just in front of the eyes, square to them.
+                if (screen) plane = { pos: add(head.pos, qRotate(head.q, [0, 0, SCREEN.depth])), q: head.q, head };
+            }
+            // Where the panel's middle goes so that the clicked point is at `target`, once it has turned to
+            // face the player from there.
+            let centre = d.centre;
+            // Right above or below the head (about the grab point's distance from the panel's middle, or nearer)
+            // the turn to face the player swings round, so the middle has no steady place: it keeps the last one
+            // across and only follows up and down.
+            const across = Math.hypot(target[0] - head.pos[0], target[2] - head.pos[2]);
+            const off = d.bar.offset(facing(d.centre, head.pos), d.grabOff);
+            if (across <= Math.hypot(off[0], off[2]) + 0.1) centre = [d.centre[0], target[1] - off[1], d.centre[2]];
+            else for (let i = 0; i < 6; i++) centre = sub(target, d.bar.offset(facing(centre, head.pos), d.grabOff));
+            const jobs = [];
+            if (d.failed || Math.hypot(...sub(centre, d.centre)) >= 0.002) {
+                const local = d.bar.toLocal(centre);
+                jobs.push(setLocal(d.bar.mover, local).then(() => {
+                    d.failed = false;
+                    d.centre = centre;
+                    if (!d.cancelled) d.bar.place.splice(0, 3, ...local);
+                }, () => { d.failed = true; }));
+            }
+            // The screen's place is used for the cursor only once Unity has taken it.
+            if (plane) jobs.push(setLocal(screen, plane.pos, qToEuler(plane.q)).then(() => { d.plane = plane; }, () => { d.plane = null; }));
+            if (!jobs.length) return;
+            d.busy = true;
+            writes = Promise.all(jobs).then(() => { d.busy = false; });
+        }
+        // Puts the panel down; with `cancel`, back where it was picked up (for when it is next built).
+        function end(cancel) {
+            const d = rig.drag;
+            if (!d) return;
+            rig.drag = null;
+            rig.endedAt = Date.now();
+            clearInterval(d.timer);
+            d.bar.showGrip();
+            if (cancel) {
+                d.cancelled = true;
+                d.bar.place.splice(0, 3, ...d.from);
+            }
+            // The screen goes out of sight after the writes still on their way, unless another drag has it.
+            writes = writes.then(async () => {
+                const gone = screen;
+                if (!gone || (rig.drag && !rig.drag.hand)) return;
+                try { await setLocal(gone, [0, -1000, 0]); } catch (e) {
+                    // It can't be left in front of the eyes, catching clicks: the next drag makes a new one.
+                    screen = null;
+                    try { gone.Destroy(); } catch (err) { }
+                }
+            });
+        }
+
+        // --- The invisible screen for desktop ---
+        // `px` pixels and `width` metres wide, `depth` metres from the eyes: the cursor can't leave it.
+        const SCREEN = { px: 512, width: 3, depth: 0.3 };
+        let screen = null, making = false;
+        async function makeScreen() {
+            if (screen || making) return;
+            making = true;
+            let go = null;
+            try {
+                const k = SCREEN.width / (SCREEN.px / 100); // a UI is 100 pixels per metre at scale 1
+                go = await new BS.GameObject({ name: 'MoveBar_Screen', localPosition: new BS.Vector3(0, -1000, 0), localScale: new BS.Vector3(k, k, k) }).Async();
+                const UI = BS.BanterUI || BS.UI;
+                const ui = await go.AddComponent(new UI(new BS.Vector2(SCREEN.px, SCREEN.px), false));
+                if (typeof ui.SetBackgroundColor === 'function') ui.SetBackgroundColor(new BS.Vector4(0, 0, 0, 0));
+                const el = ui.CreateVisualElement();
+                await el.Async();
+                // All but invisible: still something for the pointer to land on.
+                el.SetStyles({ width: '100%', height: '100%', backgroundColor: 'rgba(0, 0, 0, 0.01)' });
+                const m = SCREEN.width / SCREEN.px;
+                el.OnMouseMove(e => {
+                    const d = rig.drag, p = d && d.plane;
+                    const x = e ? Number(e.clientX) : NaN, y = e ? Number(e.clientY) : NaN;
+                    if (!p || d.hand || !Number.isFinite(x) || !Number.isFinite(y)) return;
+                    // The cursor's place in the world, then as a line from the eyes.
+                    const at = add(p.pos, qRotate(p.q, [(x - SCREEN.px / 2) * m, -(y - SCREEN.px / 2) * m, 0]));
+                    const v = sub(at, p.head.pos), len = Math.hypot(...v);
+                    if (len > 1e-6) d.dir = qRotate(qInv(p.head.q), v.map(c => c / len));
+                });
+                // The next click, wherever the cursor is, puts the panel down.
+                el.OnMouseDown(e => {
+                    if (e && e.button) return;
+                    if (rig.drag && !rig.drag.hand && Date.now() - rig.drag.at > 300) end();
+                });
+                if (typeof el.OnWheel === 'function') el.OnWheel(e => {
+                    const d = rig.drag, dy = e ? Number(e.deltaY) : 0;
+                    if (d && !d.hand && dy) d.dist = Math.max(0.4, Math.min(15, d.dist * Math.pow(1.1, -Math.sign(dy))));
+                });
+                screen = go;
+            } catch (err) {
+                if (go) { try { go.Destroy(); } catch (e) { } }
+                throw err;
+            } finally { making = false; }
+        }
+
+        (async () => {
+            // A standalone headset is always in VR; anything else is asked.
+            if (/Quest|OculusBrowser|Pico/i.test(navigator.userAgent || '')) rig.vr = true;
+            else if (typeof scene.IsVR !== 'function') rig.vr = true; // an older client: follows the hands if it has them
+            else rig.vr = (await Promise.race([scene.IsVR(), wait(3000)]).catch(() => true)) !== false;
+            makeMarkers().catch(e => console.warn('Move bar: could not follow the player', e));
+            if (!rig.vr) await makeScreen(); // now, so the first drag follows the cursor straight away
+        })().catch(e => console.warn('Move bar: could not set up', e));
+        return rig;
+    }
+
+    // Puts the bar under a panel.
+    //   mover: the object that holds the panel and turns to face the player. The bar goes in it beside the
+    //          panel, as a UI inside another UI's object doesn't show.
+    //   place: [x, y, z], where the mover is in the board's root. Kept up to date as the panel is moved.
+    //   scale: the mover's scale, [x, y, z];  panelHeight: the panel's height in pixels
+    async function addMoveBar({ title, mover, place, scale, panelHeight }) {
+        const rig = moveRig();
+        const boardPos = rig.v3(config.boardPosition), boardQ = rig.qEuler(rig.v3(config.boardRotation));
+        const boardScale = rig.v3(config.boardScale).map(n => n || 1);
+        const drop = (panelHeight + MOVE_BAR.height) / 200 + MOVE_BAR.gap / 100; // a UI is 100 pixels per metre at scale 1
+        let obj = null, rootEl = null, grip = null;
+        try {
+            obj = await new BS.GameObject({
+                name: title + '_MoveBar',
+                parent: mover,
+                localPosition: new BS.Vector3(0, -drop, 0),
+                localEulerAngles: new BS.Vector3(0, 0, 0),
+                localScale: new BS.Vector3(1, 1, 1)
+            }).Async();
+            const ui = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(MOVE_BAR.width, MOVE_BAR.height), false));
+            if (typeof ui.SetBackgroundColor === 'function') ui.SetBackgroundColor(new BS.Vector4(0, 0, 0, 0));
+            rootEl = ui.CreateVisualElement();
+            await rootEl.Async();
+            const clear = { backgroundColor: 'rgba(0, 0, 0, 0)' };
+            // A grey pill. The bar around it is clear, but still there to point at, so it's easy to hit.
+            rootEl.SetStyles({ ...clear, display: 'flex', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%' });
+            if (rootEl.parent && rootEl.parent.SetStyles) rootEl.parent.SetStyles(clear);
+            grip = ui.CreateVisualElement(rootEl);
+            await grip.Async();
+            grip.SetStyles({ width: '230px', height: '14px', borderRadius: '7px', backgroundColor: MOVE_BAR.idle });
+        } catch (err) {
+            // What was made of it goes (its elements first, as for the panel), so a failed bar leaves nothing behind.
+            for (const x of [grip, rootEl, obj]) { if (x) { try { x.Destroy(); } catch (e) { } } }
+            throw err;
+        }
+        let hover = false;
+        const bar = {
+            mover, place,
+            // In the panel's own metres (its scale only): offset() then turns them and applies the board's scale,
+            // in that order, as Unity shows the panel (it turns before the board's scale is applied).
+            metresPerPx: Math.abs(scale[0]) / 100,
+            dropM: drop * Math.abs(scale[1]),
+            offset: (q, u) => rig.qRotate(boardQ, rig.qRotate(rig.qInv(boardQ), rig.qRotate(q, u)).map((v, i) => v * boardScale[i])),
+            toWorld: p => rig.qRotate(boardQ, p.map((v, i) => v * boardScale[i])).map((v, i) => v + boardPos[i]),
+            toLocal: p => rig.qRotate(rig.qInv(boardQ), p.map((v, i) => v - boardPos[i])).map((v, i) => v / boardScale[i]),
+            // Green while the panel is held, lighter under the pointer, else grey.
+            showGrip: () => {
+                const held = rig.drag && rig.drag.bar === bar;
+                try { grip.SetStyles({ backgroundColor: held ? MOVE_BAR.held : hover ? MOVE_BAR.hover : MOVE_BAR.idle }); } catch (e) { }
+            },
+            // Before the panel is deleted. A panel still held then goes back to where it was picked up.
+            remove: () => {
+                if (rig.drag && rig.drag.bar === bar) rig.end(true);
+                try { rootEl.Destroy(); } catch (e) { console.warn(title + ': could not delete the move bar', e); }
+            }
+        };
+        if (typeof rootEl.OnMouseDown === 'function') {
+            rootEl.OnMouseDown(e => {
+                if (e && e.button) return; // the main button / trigger only
+                if (Date.now() - rig.endedAt < 400) return; // the click that just put it down
+                if (rig.drag) rig.end();
+                else rig.start(bar, e);
+            });
+            rootEl.OnMouseEnter(() => { hover = true; bar.showGrip(); });
+            rootEl.OnMouseLeave(() => { hover = false; bar.showGrip(); });
+        }
+        return bar;
+    }
+
     // --- Game panel: turn, seats, Reset and Mute, seat locking, and switching off when far away ---
     // The same code is in each of the two-player board games (it started in Chess). It uses the
     // game's own `config`, `sounds`, `MUTE_KEY`, `headTracker` and `localUid`.
@@ -1354,12 +1741,14 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, rootEl: null, culled: true, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lostInfo: [], noticeInfo: new Map(), lateResets: new Map(), receipts: new Map(), keySeen: new Map(), obsCount: 0, lastShown: new Set(), releaseLater: new Set() };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, rootEl: null, culled: true, place: null, bar: null, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, edited: null, seq: 0, meta: new Map(), lostIds: [], noticeIds: new Map(), lostLineage: [], noticeLineage: new Map(), lostChanges: [], noticeChanges: new Map(), lostInfo: [], noticeInfo: new Map(), lateResets: new Map(), receipts: new Map(), keySeen: new Map(), obsCount: 0, lastShown: new Set(), releaseLater: new Set() };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
+            // Names can hold formatting tags (<color=...>): show the plain name
+            const cleanName = n => String(n === undefined || n === null ? '' : n).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim() || 'Player';
             const u = scene.localUser;
-            return u && u.uid !== undefined ? { uid: String(u.uid), name: u.name || 'Player' } : null;
+            return u && u.uid !== undefined ? { uid: String(u.uid), name: cleanName(u.name) } : null;
         };
         const AI_UID = 'ai';
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
@@ -1855,7 +2244,8 @@
             return !!m && (String(seat.uid) === m.uid || free(side));
         }
 
-        function mayMove(side) {
+        // With takeSeat false it only says no (with its notice): it never takes a seat, and a free one counts as yes.
+        function mayMove(side, takeSeat = true) {
             if (readOnly(true)) return false;
             if (resetPending()) { notice("Resetting..."); return false; }
             if (aiMovePending()) { notice("The AI's move is on its way"); return false; }
@@ -1868,10 +2258,14 @@
             const m = me();
             if (m && String(seat.uid) === m.uid) return true;
             if (m && free(side)) {
+                if (!takeSeat) return true;
                 const label = (opts.sides.find(s => s.id === side) || {}).label || side;
                 notice(`${label} was ${present(seat.uid) ? 'idle' : 'empty'} - seat taken`);
                 const seats = { ...P.seats, [side]: { uid: m.uid, name: m.name } };
                 for (const s of opts.sides) if (s.id !== side && seats[s.id] && String(seats[s.id].uid) === m.uid) seats[s.id] = null;
+                // Both sides it changed are the move's seat changes (as writeSeats marks them), so a seat it frees counts as
+                // freed even where it matches the saved seats: an older claim of ours still on its way can't show us there too.
+                P.edited = [...new Set([...(P.edited || []), ...opts.sides.filter(s => !sameSeat(seats[s.id], P.seats[s.id])).map(s => s.id)])];
                 P.seats = seats; // the move that follows writes them
                 return true;
             }
@@ -1905,6 +2299,8 @@
             }
         }
         function clickReset() {
+            // One reset at a time: a double press sends one (also on boards that reset before the write comes back).
+            if (resetPending() || (P.sent.length && P.sent[P.sent.length - 1].kind === 'reset')) return notice(opts.optimistic ? "Game reset" : "Resetting...");
             if (!mayReset()) return;
             P.nextKind = 'reset';
             opts.reset();
@@ -2041,14 +2437,24 @@
                 const pos = config.scoreboardPosition && !config.scoreboardPosition.every(n => n === 0) ? config.scoreboardPosition : opts.position;
                 const mul = config.scoreboardScale || [1, 1, 1];
                 const base = opts.scale || 0.24;
-                const obj = await new BS.GameObject({
-                    name: opts.title + "_Panel",
+                // Where the panel is: its own place, or wherever this player has moved it (see addMoveBar).
+                if (!P.place) P.place = Array.isArray(pos) ? pos.slice(0, 3) : [pos.x, pos.y, pos.z];
+                // The mover holds the panel and the bar under it, and turns to face the player.
+                const mover = await new BS.GameObject({
+                    name: opts.title + "_PanelMover",
                     parent: opts.root(),
-                    localPosition: v3(pos),
+                    localPosition: v3(P.place),
                     localEulerAngles: v3(config.scoreboardRotation || [0, 0, 0]),
                     localScale: new BS.Vector3(base * mul[0], base * mul[1], base * mul[2])
                 }).Async();
-                const bb = await obj.AddComponent(new BS.BanterBillboard({ smoothing: 1, enableXAxis: false, enableYAxis: true }));
+                const obj = await new BS.GameObject({
+                    name: opts.title + "_Panel",
+                    parent: mover,
+                    localPosition: new BS.Vector3(0, 0, 0),
+                    localEulerAngles: new BS.Vector3(0, 0, 0),
+                    localScale: new BS.Vector3(1, 1, 1)
+                }).Async();
+                const bb = await mover.AddComponent(new BS.BanterBillboard({ smoothing: 1, enableXAxis: false, enableYAxis: true }));
                 bb.enableXAxis = false;
                 const panel = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(650, 270), false));
                 const clear = { backgroundColor: 'rgba(0,0,0,0)' };
@@ -2097,7 +2503,7 @@
                         await gameInfo.attach({
                             panel, root: rootEl, header, anchor: obj,
                             anchorScale: base * mul[0] * rootScale,
-                            mount: { parent: opts.root(), position: Array.isArray(pos) ? pos : [pos.x, pos.y, pos.z], parentScale: rootScale },
+                            mount: { parent: opts.root(), position: P.place, parentScale: rootScale },
                             game: opts.title, guideUrl: GUIDE_URL
                         });
                     } catch (e) { console.log(opts.title + ': could not add the info button: ' + (e && e.message || e)); }
@@ -2127,6 +2533,19 @@
 
                 P.ui = { obj, status, seatBtns, mute, ai: aiBtn, notice: noticeLabel };
                 update();
+                // The panel works without its bar, so a bar that fails is tried again on its own (a few times, while
+                // this panel is still up) rather than failing the panel.
+                const addBar = async tries => {
+                    try {
+                        const bar = await addMoveBar({ title: opts.title, mover, place: P.place, scale: mul.map(n => base * n), panelHeight: 270 });
+                        if (!P.ui || P.ui.obj !== obj) { bar.remove(); return; } // the panel was deleted meanwhile
+                        P.bar = bar;
+                    } catch (e) {
+                        console.warn(opts.title + ": could not add the bar that moves the panel", e);
+                        if (tries > 1) setTimeout(() => { if (P.ui && P.ui.obj === obj && !P.bar) addBar(tries - 1); }, 10000);
+                    }
+                };
+                await addBar(3);
             })().catch(e => console.warn(opts.title + ": could not build the panel", e)).finally(() => {
                 P.building = null;
             });
@@ -2167,6 +2586,8 @@
                 P.culled = false;
                 await opts.redraw();
                 await build();
+                // (a panel that failed to build counts as a failed build: deleted and tried again)
+                if (!config.hideUI && !P.ui) throw new Error("the panel wasn't built");
             } catch (e) {
                 retryAt = steadyNow() + 10000;
                 await deleteGame(); // whatever was built of it
@@ -2181,7 +2602,8 @@
             P.culled = true;
             await Promise.race([Promise.allSettled([P.building, opts.drawn()]), new Promise(r => setTimeout(r, 8000))]);
             const rootEl = P.rootEl;
-            P.ui = P.rootEl = null;
+            if (P.bar) P.bar.remove();
+            P.ui = P.rootEl = P.bar = null;
             // The panel's elements go before its object: deleting only the object leaves them all in the
             // page's list of elements, which would grow with every rebuild.
             if (rootEl) {
